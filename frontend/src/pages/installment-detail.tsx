@@ -1,5 +1,9 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import {
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 import axios from "axios";
 import {
   ArrowRight,
@@ -20,11 +24,15 @@ import {
   Circle,
   Eye,
 } from "lucide-react";
-import { toJalaali, toGregorian, jalaaliMonthLength } from "jalaali-js";
-import type {
-  InstallmentRecord,
-  InstallmentPayment,
-} from "../types/installment";
+import {
+  formatCurrency,
+  formatJalaliDate,
+  isoToJalali,
+  addJalaliMonths,
+  jalaliToISO,
+  startOfToday,
+} from "../utils/installment-status";
+import type { InstallmentRecord } from "../types/installment";
 import {
   getInstallment,
   deleteInstallment,
@@ -32,28 +40,14 @@ import {
   deletePayment,
 } from "../api/installments";
 import { PAYMENT_METHOD_LABELS } from "../types/installment";
+import type { InstallmentPayment } from "../types/installment";
 import ConfirmDialog from "../components/confirm-dialog";
 import Dialog from "../components/dialog";
 import { useToast } from "../components/toast";
 import JalaliDatePicker from "../components/jalali-date-picker";
 import CustomSelect from "../components/custom-select";
 import type { CustomSelectOption } from "../components/custom-select";
-
-function formatCurrency(amount: number): string {
-  return new Intl.NumberFormat("fa-IR").format(amount) + " ریال";
-}
-
-function formatJalaliDate(dateStr: string): string {
-  if (!dateStr) return "—";
-  try {
-    const d = new Date(dateStr + (dateStr.includes("T") ? "" : "T00:00:00"));
-    if (isNaN(d.getTime())) return dateStr;
-    const j = toJalaali(d);
-    return `${j.jy}/${String(j.jm).padStart(2, "0")}/${String(j.jd).padStart(2, "0")}`;
-  } catch {
-    return dateStr;
-  }
-}
+import { useInstallments } from "../context/use-installments";
 
 /** Get today's date as Gregorian YYYY-MM-DD */
 function getTodayISO(): string {
@@ -77,31 +71,6 @@ interface ScheduleItem {
   payment?: InstallmentPayment; // payment details if paid
 }
 
-/** Convert Gregorian YYYY-MM-DD to Jalali {jy,jm,jd} */
-function isoToJalali(
-  iso: string,
-): { jy: number; jm: number; jd: number } | null {
-  if (!iso) return null;
-  const d = new Date(iso + "T00:00:00");
-  if (isNaN(d.getTime())) return null;
-  return toJalaali(d);
-}
-
-/** Add N months to a Jalali date, clamping day to max valid day */
-function addJalaliMonths(
-  jy: number,
-  jm: number,
-  jd: number,
-  months: number,
-): { jy: number; jm: number; jd: number } {
-  const totalMonths = jy * 12 + (jm - 1) + months;
-  const newJy = Math.floor(totalMonths / 12);
-  const newJm = (totalMonths % 12) + 1;
-  const maxDay = jalaaliMonthLength(newJy, newJm);
-  const newJd = jd > maxDay ? maxDay : jd;
-  return { jy: newJy, jm: newJm, jd: newJd };
-}
-
 /** Build payment schedule from installment data + DB payments */
 function buildSchedule(
   startDate: string,
@@ -111,8 +80,7 @@ function buildSchedule(
   const jalaliStart = isoToJalali(startDate);
   if (!jalaliStart) return [];
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const today = startOfToday();
 
   // Create a map of installment_number → payment for quick lookup
   const paymentMap = new Map<number, InstallmentPayment>();
@@ -126,8 +94,7 @@ function buildSchedule(
       jalaliStart.jd,
       i,
     );
-    const g = toGregorian(due.jy, due.jm, due.jd);
-    const dueIso = `${String(g.gy).padStart(4, "0")}-${String(g.gm).padStart(2, "0")}-${String(g.gd).padStart(2, "0")}`;
+    const dueIso = jalaliToISO(due);
     const dueDate = new Date(dueIso + "T00:00:00");
     const isDue = today >= dueDate;
     const installmentNumber = i + 1;
@@ -147,8 +114,10 @@ function buildSchedule(
 export default function InstallmentDetail() {
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
 
   const { notify, renderToast } = useToast();
+  const { refreshInstallments } = useInstallments();
 
   const [record, setRecord] = useState<InstallmentRecord | null>(null);
   const [loading, setLoading] = useState(true);
@@ -241,6 +210,8 @@ export default function InstallmentDetail() {
         setPaymentDate("");
         setPaymentNote("");
         notify("پرداخت با موفقیت ثبت شد", "success");
+        // Keep the header notification bell in sync
+        void refreshInstallments();
       } catch (err: unknown) {
         let message = "خطا در ثبت پرداخت";
         if (axios.isAxiosError(err)) {
@@ -254,7 +225,7 @@ export default function InstallmentDetail() {
         setSubmittingPayment(false);
       }
     },
-    [recordId, paymentMethod, paymentDate, paymentNote, submittingPayment, notify, setPaymentFormInstallment],
+    [recordId, paymentMethod, paymentDate, paymentNote, submittingPayment, notify, setPaymentFormInstallment, refreshInstallments],
   );
 
   // Delete payment via API (unpay)
@@ -273,6 +244,8 @@ export default function InstallmentDetail() {
         );
 
         notify("پرداخت با موفقیت لغو شد", "success");
+        // Keep the header notification bell in sync
+        void refreshInstallments();
       } catch (err: unknown) {
         let message = "خطا در لغو پرداخت";
         if (axios.isAxiosError(err)) {
@@ -287,7 +260,7 @@ export default function InstallmentDetail() {
         setUnpayConfirmOpen(null);
       }
     },
-    [recordId, unpaying, notify],
+    [recordId, unpaying, notify, refreshInstallments],
   );
 
   // Load installment + payments from API
@@ -340,11 +313,44 @@ export default function InstallmentDetail() {
     };
   }, [id]);
 
+  // Open the payment form automatically when arriving from the notification
+  // bell's "Pay Now" link (/installments/:id?pay=<installment_number>).
+  useEffect(() => {
+    if (loading || !record) return;
+
+    const payParam = Number(searchParams.get("pay"));
+    if (!payParam) return;
+
+    setSearchParams({}, { replace: true });
+
+    const totalInstallments = data?.total_installments ?? 0;
+    const alreadyPaid = payments.some(
+      (p) => p.installment_number === payParam,
+    );
+
+    if (
+      payParam >= 1 &&
+      payParam <= totalInstallments &&
+      !alreadyPaid &&
+      paymentFormInstallment === null
+    ) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- open the payment form once after the record loads
+      setPaymentFormInstallment(payParam);
+      setPaymentMethod(
+        paymentMethodOptions.length === 1 ? paymentMethodOptions[0].value : "",
+      );
+      setPaymentDate(getTodayISO());
+      setPaymentNote("");
+    }
+  }, [record, loading, searchParams, setSearchParams, payments, data, paymentFormInstallment, paymentMethodOptions]);
+
   async function handleDeleteConfirm() {
     if (!recordId) return;
     setDeleting(true);
     try {
       await deleteInstallment(recordId);
+      // Keep the header notification bell in sync
+      void refreshInstallments();
       navigate("/installments/list", {
         state: { toast: "قسط با موفقیت حذف شد" },
       });

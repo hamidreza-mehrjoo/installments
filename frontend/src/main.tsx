@@ -5,12 +5,15 @@ import "./index.css";
 import "./App.css";
 import App from "./App";
 import { AuthProvider } from "./context/auth-provider";
+import { InstallmentsProvider } from "./context/installments-provider";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <BrowserRouter>
       <AuthProvider>
-        <App />
+        <InstallmentsProvider>
+          <App />
+        </InstallmentsProvider>
       </AuthProvider>
     </BrowserRouter>
   </StrictMode>,

@@ -38,6 +38,10 @@ class InstallmentController extends Controller
 
         try {
             $installments = Installment::where('user_id', $request->user()->id)
+                ->with(['payments' => function ($query) {
+                    $query->select('id', 'installment_id', 'installment_number', 'paid_at', 'payment_method', 'note', 'payment_date')
+                        ->orderBy('installment_number');
+                }])
                 ->orderByDesc('updated_at')
                 ->get();
 

@@ -55,6 +55,17 @@ export interface InstallmentPayment {
   updated_at?: string;
 }
 
+/** An overdue, unpaid installment shown in the notification bell dropdown */
+export interface OverdueInstallmentItem {
+  installmentId: number;
+  installmentNumber: number;
+  title: string;
+  bankName: string;
+  amount: number;
+  dueDateGregorian: string; // YYYY-MM-DD
+  dueDateJalali: string; // YYYY/MM/DD
+}
+
 /** Generic installment record wrapper */
 export interface InstallmentRecord {
   id: number;
