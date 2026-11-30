@@ -1,6 +1,7 @@
 import { useState, useEffect, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import axios from "axios";
+import { toJalaali, toGregorian, jalaaliMonthLength } from "jalaali-js";
 import {
   ArrowRight,
   Plus,
@@ -26,6 +27,7 @@ import {
   updateBankFacility,
 } from "../api/installments";
 import ConfirmDialog from "../components/confirm-dialog";
+import { useToast } from "../components/toast";
 import JalaliDatePicker from "../components/jalali-date-picker";
 import CustomSelect from "../components/custom-select";
 import type { CustomSelectOption } from "../components/custom-select";
@@ -47,6 +49,36 @@ function formatCardNumber(raw: string): string {
 /** Strip dashes and non-digits from card value */
 function cardDigits(raw: string): string {
   return raw.replace(/[^0-9]/g, "").slice(0, 16);
+}
+
+/* ── End-date calculation ──────────────────────────────────── */
+
+/**
+ * Calculate the facility end date as the last installment's due date.
+ * Installments are monthly (project convention), so the end date is the
+ * start date plus (total_installments - 1) Jalali months, clamped to the
+ * target month's max day (handles 29/30/31-day months and leap years).
+ *
+ * Returns a Gregorian YYYY-MM-DD string, or "" when inputs are invalid.
+ */
+function calculateEndDate(
+  startDate: string,
+  totalInstallments: number,
+): string {
+  if (!startDate || !totalInstallments || totalInstallments < 1) return "";
+
+  const d = new Date(startDate + "T00:00:00");
+  if (isNaN(d.getTime())) return "";
+
+  const { jy, jm, jd } = toJalaali(d);
+  const monthsToAdd = totalInstallments - 1;
+  const totalMonths = jy * 12 + (jm - 1) + monthsToAdd;
+  const endJy = Math.floor(totalMonths / 12);
+  const endJm = (totalMonths % 12) + 1;
+  const endJd = Math.min(jd, jalaaliMonthLength(endJy, endJm));
+
+  const g = toGregorian(endJy, endJm, endJd);
+  return `${String(g.gy).padStart(4, "0")}-${String(g.gm).padStart(2, "0")}-${String(g.gd).padStart(2, "0")}`;
 }
 
 /* ── Constants ─────────────────────────────────────────────── */
@@ -116,25 +148,68 @@ export default function BankFacilityForm() {
   const [form, setForm] = useState<BankFacility>(EMPTY_FORM);
   const [loading, setLoading] = useState(false);
   const [fetchingRecord, setFetchingRecord] = useState(() => isEdit);
-  const [success, setSuccess] = useState(false);
   const [error, setError] = useState("");
+
+  // When true, the user edited the end date manually, so automatic
+  // recalculation must not overwrite it.
+  const [endDateManuallyEdited, setEndDateManuallyEdited] =
+    useState(false);
+
+  // Per-field validation errors, keyed by form field name. The message
+  // uses the field's visible Persian label, e.g. «مقدار تاریخ شروع تسهیلات نباید خالی باشد.»
+  const [fieldErrors, setFieldErrors] = useState<Partial<
+    Record<keyof BankFacility, string>
+  >>({});
 
   // Confirmation dialog
   const [confirmOpen, setConfirmOpen] = useState(false);
+
+  const { notify, renderToast } = useToast();
 
   // Display-only formatted values for currency inputs
   const [loanDisplay, setLoanDisplay] = useState("");
   const [installmentDisplay, setInstallmentDisplay] = useState("");
 
-  // Fetch existing record in edit mode
+  // Fetch existing record in edit mode.
+  // The stored end_date is authoritative and must not be overwritten.
   useEffect(() => {
     if (!id) return;
     getInstallment(Number(id))
       .then((record) => {
-        const d = record.data || EMPTY_FORM;
-        setForm(d);
-        setLoanDisplay(formatWithCommas(d.total_loan_amount));
-        setInstallmentDisplay(formatWithCommas(d.installment_amount));
+        // Normalize the fetched record: older records may miss fields (e.g.
+        // payment_methods or amounts). Filling gaps here guarantees the form
+        // never renders undefined values that would crash the page.
+        const d: Partial<BankFacility> = record.data ?? {};
+        const normalized: BankFacility = {
+          ...EMPTY_FORM,
+          ...d,
+          total_installments: Number(d.total_installments) || 0,
+          total_loan_amount: Number(d.total_loan_amount) || 0,
+          installment_amount: Number(d.installment_amount) || 0,
+          start_date: d.start_date || "",
+          end_date: d.end_date || "",
+          payment_methods:
+            Array.isArray(d.payment_methods) && d.payment_methods.length > 0
+              ? d.payment_methods
+              : EMPTY_FORM.payment_methods,
+        };
+        setForm(normalized);
+        setLoanDisplay(formatWithCommas(normalized.total_loan_amount));
+        setInstallmentDisplay(formatWithCommas(normalized.installment_amount));
+        // The stored end_date is authoritative: only allow auto-recalc when
+        // it already matches the calculated value (i.e. it was never
+        // customized by the user).
+        setEndDateManuallyEdited(
+          Boolean(
+            normalized.start_date &&
+              normalized.total_installments &&
+              normalized.end_date !==
+                calculateEndDate(
+                  normalized.start_date,
+                  normalized.total_installments,
+                ),
+          ),
+        );
       })
       .catch(() => setError("خطا در بارگذاری اطلاعات"))
       .finally(() => setFetchingRecord(false));
@@ -145,6 +220,102 @@ export default function BankFacilityForm() {
     value: BankFacility[K],
   ) => {
     setForm((prev) => ({ ...prev, [key]: value }));
+  };
+
+  /* ── Validation ────────────────────────────────────────────── */
+
+  /** Required-field labels, matching the visible form labels. */
+  const FIELD_LABELS: Record<string, string> = {
+    title: "عنوان تسهیلات",
+    bank_name: "نام بانک",
+    total_loan_amount: "مبلغ کل وام",
+    installment_amount: "مبلغ هر قسط",
+    total_installments: "تعداد اقساط",
+    start_date: "تاریخ شروع تسهیلات",
+    end_date: "تاریخ پایان تسهیلات",
+    payment_methods: "شیوه پرداخت",
+  };
+
+  /** Validate one field against a concrete value; returns an error message or "". */
+  function validateFieldValue(
+    key: keyof BankFacility,
+    value: BankFacility[keyof BankFacility],
+  ): string {
+    const label = FIELD_LABELS[key];
+    if (!label) return "";
+
+    let invalid = false;
+    if (key === "payment_methods") {
+      const methods = value as PaymentMethod[];
+      invalid =
+        !Array.isArray(methods) ||
+        methods.length === 0 ||
+        methods.some((m) => !m.type || !m.value.trim());
+    } else if (typeof value === "string") {
+      invalid = value.trim() === "";
+    } else if (typeof value === "number") {
+      invalid = value <= 0;
+    }
+    return invalid ? `مقدار ${label} نباید خالی باشد.` : "";
+  }
+
+  /** Validate all required fields; returns the error map (empty if valid). */
+  function validateAllFields(
+    formToValidate: BankFacility,
+  ): Partial<Record<keyof BankFacility, string>> {
+    const requiredKeys: (keyof BankFacility)[] = [
+      "title",
+      "bank_name",
+      "total_loan_amount",
+      "installment_amount",
+      "total_installments",
+      "start_date",
+      "end_date",
+      "payment_methods",
+    ];
+    const errors: Partial<Record<keyof BankFacility, string>> = {};
+    for (const key of requiredKeys) {
+      const msg = validateFieldValue(key, formToValidate[key]);
+      if (msg) errors[key] = msg;
+    }
+    return errors;
+  }
+
+  /**
+   * Re-validate one field on change using the NEW value (not the stale
+   * closure form); clears the error as soon as the field becomes valid.
+   */
+  const revalidateField = (
+    key: keyof BankFacility,
+    value: BankFacility[keyof BankFacility],
+  ) => {
+    setFieldErrors((prev) => {
+      if (!(key in prev)) return prev;
+      const msg = validateFieldValue(key, value);
+      if (msg) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  /**
+   * Start-date change: also recalculate the end date unless the user has
+   * manually customized it.
+   */
+  const handleStartDateChange = (gregorianDate: string) => {
+    setForm((prev) => {
+      const next = { ...prev, start_date: gregorianDate };
+      if (!endDateManuallyEdited) {
+        const calculated = calculateEndDate(
+          gregorianDate,
+          prev.total_installments,
+        );
+        if (calculated) next.end_date = calculated;
+      }
+      return next;
+    });
+    revalidateField("start_date", gregorianDate);
   };
 
   const addPaymentMethod = () => {
@@ -173,7 +344,13 @@ export default function BankFacilityForm() {
       updated[index].label = PAYMENT_METHOD_LABELS[value as PaymentMethodType];
     }
     updateField("payment_methods", updated);
+    revalidateField("payment_methods", updated);
   };
+
+  function handleTitleChange(v: string) {
+    updateField("title", v);
+    revalidateField("title", v);
+  }
 
   /* ── Formatted input handlers ─────────────────────────────── */
 
@@ -188,6 +365,7 @@ export default function BankFacilityForm() {
     const num = Number(digits);
     setLoanDisplay(formatWithCommas(num));
     updateField("total_loan_amount", num);
+    revalidateField("total_loan_amount", num);
   }
 
   function handleInstallmentAmountChange(
@@ -203,6 +381,7 @@ export default function BankFacilityForm() {
     const num = Number(digits);
     setInstallmentDisplay(formatWithCommas(num));
     updateField("installment_amount", num);
+    revalidateField("installment_amount", num);
   }
 
   function handleInstallmentCountChange(
@@ -211,15 +390,27 @@ export default function BankFacilityForm() {
     const raw = e.target.value;
     if (raw === "") {
       updateField("total_installments", 0);
+      revalidateField("total_installments", 0);
       return;
     }
     // Strip leading zeros and non-digits
     const cleaned = raw.replace(/^0+/, "").replace(/[^0-9]/g, "");
     if (cleaned === "") {
       updateField("total_installments", 0);
+      revalidateField("total_installments", 0);
       return;
     }
-    updateField("total_installments", Number(cleaned));
+    const count = Number(cleaned);
+    setForm((prev) => {
+      const next = { ...prev, total_installments: count };
+      // Recalculate end date from the new count unless manually edited.
+      if (!endDateManuallyEdited && prev.start_date) {
+        const calculated = calculateEndDate(prev.start_date, count);
+        if (calculated) next.end_date = calculated;
+      }
+      return next;
+    });
+    revalidateField("total_installments", count);
   }
 
   function handleCardNumberChange(
@@ -240,9 +431,18 @@ export default function BankFacilityForm() {
 
   /* ── Submit ───────────────────────────────────────────────── */
 
-  // Called when user clicks submit button — opens confirm dialog
+  // Called when user clicks submit button — validates required fields
+  // first, then opens the confirm dialog only if the form is valid.
   function handleFormSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
+
+    const errors = validateAllFields(form);
+    setFieldErrors(errors);
+    if (Object.keys(errors).length > 0) {
+      // Don't open the confirm dialog when the form is invalid.
+      return;
+    }
+
     setConfirmOpen(true);
   }
 
@@ -257,8 +457,15 @@ export default function BankFacilityForm() {
       } else {
         await createBankFacility(form);
       }
-      setSuccess(true);
-      setTimeout(() => navigate("/installments/list"), 2000);
+      // Navigate immediately on success — no artificial delay. The list
+      // page shows the success toast from navigation state.
+      navigate("/installments/list", {
+        state: {
+          toast: isEdit
+            ? "تغییرات با موفقیت ذخیره شد"
+            : "تسهیلات با موفقیت ثبت شد",
+        },
+      });
     } catch (err: unknown) {
       let message = "خطا در ثبت اطلاعات";
       if (axios.isAxiosError(err)) {
@@ -267,10 +474,22 @@ export default function BankFacilityForm() {
           message = data.message;
           if (data.detail) message += ` (${data.detail})`;
         } else if (data?.errors) {
-          const validationErrors = Object.values(
-            data.errors as Record<string, string[]>,
-          ).flat();
-          message = validationErrors.join("\n");
+          const validationErrors = data.errors as Record<string, string[]>;
+          // Map backend validation errors to the matching inputs, in fully
+          // Persian wording (never surface raw Laravel/English messages).
+          const mapped: Partial<Record<keyof BankFacility, string>> = {};
+          for (const field of Object.keys(validationErrors)) {
+            const rootKey = field.replace(/^data\./, "").split(".")[0];
+            const fieldLabel = FIELD_LABELS[rootKey];
+            if (fieldLabel) {
+              mapped[rootKey as keyof BankFacility] =
+                `مقدار ${fieldLabel} نامعتبر است.`;
+            }
+          }
+          if (Object.keys(mapped).length > 0) {
+            setFieldErrors(mapped);
+          }
+          message = "اطلاعات وارد شده معتبر نیست. لطفاً موارد مشخص‌شده را اصلاح کنید.";
         } else if (err.response?.statusText) {
           message = `${err.response.status} - ${err.response.statusText}`;
         }
@@ -278,6 +497,7 @@ export default function BankFacilityForm() {
         message = err.message;
       }
       setError(message);
+      notify(message, "error");
       setConfirmOpen(false);
     } finally {
       setLoading(false);
@@ -288,22 +508,6 @@ export default function BankFacilityForm() {
     return (
       <div className="flex min-h-[60vh] items-center justify-center">
         <Loader2 className="h-8 w-8 animate-spin text-indigo-400" />
-      </div>
-    );
-  }
-
-  if (success) {
-    return (
-      <div className="flex min-h-[60vh] flex-col items-center justify-center">
-        <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-emerald-100">
-          <CheckCircle2 className="h-8 w-8 text-emerald-600" />
-        </div>
-        <h2 className="mb-2 text-xl font-bold text-gray-900">
-          اطلاعات با موفقیت {isEdit ? "ویرایش" : "ثبت"} شد
-        </h2>
-        <p className="text-sm text-gray-500">
-          در حال انتقال به صفحه لیست اقساط...
-        </p>
       </div>
     );
   }
@@ -329,7 +533,11 @@ export default function BankFacilityForm() {
         </div>
       </div>
 
-      <form onSubmit={handleFormSubmit} className="space-y-6">
+      {/* noValidate: the custom validation system owns all messaging and
+          styling. Native validation would otherwise focus the visually hidden
+          select inside CustomSelect and scroll the page away (blank screen)
+          before the submit handler ever runs. */}
+      <form onSubmit={handleFormSubmit} noValidate className="space-y-6">
         {/* Loan Info */}
         <div className="rounded-2xl border border-black/10 bg-white p-6 shadow-sm">
           <div className="mb-5 flex items-center gap-2">
@@ -345,11 +553,20 @@ export default function BankFacilityForm() {
               <input
                 type="text"
                 value={form.title}
-                onChange={(e) => updateField("title", e.target.value)}
+                onChange={(e) => handleTitleChange(e.target.value)}
                 required
                 placeholder="مثال: وام مسکن بانک ملت"
-                className="w-full rounded-xl border border-black/10 bg-gray-50 px-4 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 outline-none transition-all focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/20"
+                className={`w-full rounded-xl border bg-gray-50 px-4 py-2.5 text-sm text-gray-900 placeholder:text-gray-400 outline-none transition-all focus:bg-white focus:ring-2 ${
+                  fieldErrors.title
+                    ? "border-red-400 focus:border-red-400 focus:ring-red-500/20"
+                    : "border-black/10 focus:border-indigo-400 focus:ring-indigo-500/20"
+                }`}
               />
+              {fieldErrors.title && (
+                <p className="mt-1.5 text-xs font-medium text-red-600">
+                  {fieldErrors.title}
+                </p>
+              )}
             </div>
 
             <div className="sm:col-span-2">
@@ -360,9 +577,17 @@ export default function BankFacilityForm() {
                 value={form.bank_name}
                 options={BANK_OPTIONS}
                 placeholder="انتخاب کنید..."
-                onChange={(v) => updateField("bank_name", v)}
-                required
+                onChange={(v) => {
+                  updateField("bank_name", v);
+                  revalidateField("bank_name", v);
+                }}
+                invalid={Boolean(fieldErrors.bank_name)}
               />
+              {fieldErrors.bank_name && (
+                <p className="mt-1.5 text-xs font-medium text-red-600">
+                  {fieldErrors.bank_name}
+                </p>
+              )}
             </div>
 
             <div>
@@ -378,9 +603,18 @@ export default function BankFacilityForm() {
                   onChange={handleLoanAmountChange}
                   required
                   placeholder="مثال: 500,000,000"
-                  className="w-full rounded-xl border border-black/10 bg-gray-50 py-2.5 pr-10 pl-4 text-sm text-gray-900 outline-none transition-all focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/20"
+                  className={`w-full rounded-xl border bg-gray-50 py-2.5 pr-10 pl-4 text-sm text-gray-900 outline-none transition-all focus:bg-white focus:ring-2 ${
+                    fieldErrors.total_loan_amount
+                      ? "border-red-400 focus:border-red-400 focus:ring-red-500/20"
+                      : "border-black/10 focus:border-indigo-400 focus:ring-indigo-500/20"
+                  }`}
                 />
               </div>
+              {fieldErrors.total_loan_amount && (
+                <p className="mt-1.5 text-xs font-medium text-red-600">
+                  {fieldErrors.total_loan_amount}
+                </p>
+              )}
             </div>
 
             <div>
@@ -396,9 +630,18 @@ export default function BankFacilityForm() {
                   onChange={handleInstallmentAmountChange}
                   required
                   placeholder="مثال: 45,000,000"
-                  className="w-full rounded-xl border border-black/10 bg-gray-50 py-2.5 pr-10 pl-4 text-sm text-gray-900 outline-none transition-all focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/20"
+                  className={`w-full rounded-xl border bg-gray-50 py-2.5 pr-10 pl-4 text-sm text-gray-900 outline-none transition-all focus:bg-white focus:ring-2 ${
+                    fieldErrors.installment_amount
+                      ? "border-red-400 focus:border-red-400 focus:ring-red-500/20"
+                      : "border-black/10 focus:border-indigo-400 focus:ring-indigo-500/20"
+                  }`}
                 />
               </div>
+              {fieldErrors.installment_amount && (
+                <p className="mt-1.5 text-xs font-medium text-red-600">
+                  {fieldErrors.installment_amount}
+                </p>
+              )}
             </div>
 
             <div>
@@ -416,9 +659,18 @@ export default function BankFacilityForm() {
                   min={1}
                   max={360}
                   placeholder="12"
-                  className="w-full rounded-xl border border-black/10 bg-gray-50 py-2.5 pr-10 pl-4 text-sm text-gray-900 outline-none transition-all focus:border-indigo-400 focus:bg-white focus:ring-2 focus:ring-indigo-500/20"
+                  className={`w-full rounded-xl border bg-gray-50 py-2.5 pr-10 pl-4 text-sm text-gray-900 outline-none transition-all focus:bg-white focus:ring-2 ${
+                    fieldErrors.total_installments
+                      ? "border-red-400 focus:border-red-400 focus:ring-red-500/20"
+                      : "border-black/10 focus:border-indigo-400 focus:ring-indigo-500/20"
+                  }`}
                 />
               </div>
+              {fieldErrors.total_installments && (
+                <p className="mt-1.5 text-xs font-medium text-red-600">
+                  {fieldErrors.total_installments}
+                </p>
+              )}
             </div>
 
             <div />
@@ -441,9 +693,14 @@ export default function BankFacilityForm() {
               </label>
               <JalaliDatePicker
                 value={form.start_date}
-                onChange={(g) => updateField("start_date", g)}
-                required
+                onChange={handleStartDateChange}
+                invalid={Boolean(fieldErrors.start_date)}
               />
+              {fieldErrors.start_date && (
+                <p className="mt-1.5 text-xs font-medium text-red-600">
+                  {fieldErrors.start_date}
+                </p>
+              )}
             </div>
 
             <div>
@@ -452,9 +709,19 @@ export default function BankFacilityForm() {
               </label>
               <JalaliDatePicker
                 value={form.end_date}
-                onChange={(g) => updateField("end_date", g)}
-                required
+                onChange={(g) => {
+                  // Manual edit — stop auto-overwriting from now on.
+                  setEndDateManuallyEdited(true);
+                  updateField("end_date", g);
+                  revalidateField("end_date", g);
+                }}
+                invalid={Boolean(fieldErrors.end_date)}
               />
+              {fieldErrors.end_date && (
+                <p className="mt-1.5 text-xs font-medium text-red-600">
+                  {fieldErrors.end_date}
+                </p>
+              )}
             </div>
           </div>
         </div>
@@ -492,6 +759,10 @@ export default function BankFacilityForm() {
                       options={PAYMENT_TYPE_OPTIONS}
                       placeholder="انتخاب کنید..."
                       onChange={(v) => updatePaymentMethod(index, "type", v)}
+                      invalid={
+                        Boolean(fieldErrors.payment_methods) &&
+                        !method.type
+                      }
                     />
                   </div>
 
@@ -525,7 +796,12 @@ export default function BankFacilityForm() {
                             ? "شماره حساب"
                             : "شماره تسهیلات"
                       }
-                      className={`w-full rounded-lg border border-black/10 bg-white px-4 py-2.5 text-base font-medium text-gray-900 placeholder:text-gray-400 outline-none transition-all focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20${method.type !== "card_transfer" ? " num-ltr-value" : ""}`}
+                      className={`w-full rounded-lg border bg-white px-4 py-2.5 text-base font-medium text-gray-900 placeholder:text-gray-400 outline-none transition-all focus:ring-2 ${
+                        Boolean(fieldErrors.payment_methods) &&
+                        !method.value.trim()
+                          ? "border-red-400 focus:border-red-400 focus:ring-red-500/20"
+                          : "border-black/10 focus:border-indigo-400 focus:ring-indigo-500/20"
+                      }${method.type !== "card_transfer" ? " num-ltr-value" : ""}`}
                     />
                   </div>
                 </div>
@@ -541,6 +817,11 @@ export default function BankFacilityForm() {
                 )}
               </div>
             ))}
+            {fieldErrors.payment_methods && (
+              <p className="text-xs font-medium text-red-600">
+                {fieldErrors.payment_methods}
+              </p>
+            )}
           </div>
         </div>
 
@@ -592,6 +873,8 @@ export default function BankFacilityForm() {
           </button>
         </div>
       </form>
+
+      {renderToast()}
 
       {/* Save Confirmation Dialog */}
       <ConfirmDialog

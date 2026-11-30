@@ -1,4 +1,4 @@
-import api from "../api";
+import api, { extractApiErrorMessage } from "../api";
 import type { BankFacility, InstallmentRecord, InstallmentPayment } from "../types/installment";
 
 /** Create a new bank facility installment */
@@ -66,3 +66,5 @@ export async function deletePayment(
   );
   return response.data;
 }
+
+export { extractApiErrorMessage };

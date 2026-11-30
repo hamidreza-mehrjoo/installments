@@ -1,5 +1,9 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import {
+  useNavigate,
+  useParams,
+  useSearchParams,
+} from "react-router-dom";
 import axios from "axios";
 import {
   ArrowRight,
@@ -18,14 +22,17 @@ import {
   CheckCircle2,
   CircleDot,
   Circle,
-  ChevronDown,
-  ChevronUp,
+  Eye,
 } from "lucide-react";
-import { toJalaali, toGregorian, jalaaliMonthLength } from "jalaali-js";
-import type {
-  InstallmentRecord,
-  InstallmentPayment,
-} from "../types/installment";
+import {
+  formatCurrency,
+  formatJalaliDate,
+  isoToJalali,
+  addJalaliMonths,
+  jalaliToISO,
+  startOfToday,
+} from "../utils/installment-status";
+import type { InstallmentRecord } from "../types/installment";
 import {
   getInstallment,
   deleteInstallment,
@@ -33,26 +40,14 @@ import {
   deletePayment,
 } from "../api/installments";
 import { PAYMENT_METHOD_LABELS } from "../types/installment";
+import type { InstallmentPayment } from "../types/installment";
 import ConfirmDialog from "../components/confirm-dialog";
+import Dialog from "../components/dialog";
+import { useToast } from "../components/toast";
 import JalaliDatePicker from "../components/jalali-date-picker";
 import CustomSelect from "../components/custom-select";
 import type { CustomSelectOption } from "../components/custom-select";
-
-function formatCurrency(amount: number): string {
-  return new Intl.NumberFormat("fa-IR").format(amount) + " ریال";
-}
-
-function formatJalaliDate(dateStr: string): string {
-  if (!dateStr) return "—";
-  try {
-    const d = new Date(dateStr + (dateStr.includes("T") ? "" : "T00:00:00"));
-    if (isNaN(d.getTime())) return dateStr;
-    const j = toJalaali(d);
-    return `${j.jy}/${String(j.jm).padStart(2, "0")}/${String(j.jd).padStart(2, "0")}`;
-  } catch {
-    return dateStr;
-  }
-}
+import { useInstallments } from "../context/use-installments";
 
 /** Get today's date as Gregorian YYYY-MM-DD */
 function getTodayISO(): string {
@@ -76,31 +71,6 @@ interface ScheduleItem {
   payment?: InstallmentPayment; // payment details if paid
 }
 
-/** Convert Gregorian YYYY-MM-DD to Jalali {jy,jm,jd} */
-function isoToJalali(
-  iso: string,
-): { jy: number; jm: number; jd: number } | null {
-  if (!iso) return null;
-  const d = new Date(iso + "T00:00:00");
-  if (isNaN(d.getTime())) return null;
-  return toJalaali(d);
-}
-
-/** Add N months to a Jalali date, clamping day to max valid day */
-function addJalaliMonths(
-  jy: number,
-  jm: number,
-  jd: number,
-  months: number,
-): { jy: number; jm: number; jd: number } {
-  const totalMonths = jy * 12 + (jm - 1) + months;
-  const newJy = Math.floor(totalMonths / 12);
-  const newJm = (totalMonths % 12) + 1;
-  const maxDay = jalaaliMonthLength(newJy, newJm);
-  const newJd = jd > maxDay ? maxDay : jd;
-  return { jy: newJy, jm: newJm, jd: newJd };
-}
-
 /** Build payment schedule from installment data + DB payments */
 function buildSchedule(
   startDate: string,
@@ -110,8 +80,7 @@ function buildSchedule(
   const jalaliStart = isoToJalali(startDate);
   if (!jalaliStart) return [];
 
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const today = startOfToday();
 
   // Create a map of installment_number → payment for quick lookup
   const paymentMap = new Map<number, InstallmentPayment>();
@@ -125,8 +94,7 @@ function buildSchedule(
       jalaliStart.jd,
       i,
     );
-    const g = toGregorian(due.jy, due.jm, due.jd);
-    const dueIso = `${String(g.gy).padStart(4, "0")}-${String(g.gm).padStart(2, "0")}-${String(g.gd).padStart(2, "0")}`;
+    const dueIso = jalaliToISO(due);
     const dueDate = new Date(dueIso + "T00:00:00");
     const isDue = today >= dueDate;
     const installmentNumber = i + 1;
@@ -146,6 +114,10 @@ function buildSchedule(
 export default function InstallmentDetail() {
   const navigate = useNavigate();
   const { id } = useParams<{ id: string }>();
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const { notify, renderToast } = useToast();
+  const { refreshInstallments } = useInstallments();
 
   const [record, setRecord] = useState<InstallmentRecord | null>(null);
   const [loading, setLoading] = useState(true);
@@ -159,16 +131,16 @@ export default function InstallmentDetail() {
   const [payments, setPayments] = useState<InstallmentPayment[]>([]);
 
   // Payment form state
-  const [paymentFormOpen, setPaymentFormOpen] = useState<number | null>(null); // installment_number or null
+  const [paymentFormInstallment, setPaymentFormInstallment] = useState<
+    number | null
+  >(null); // installment_number or null
   const [paymentMethod, setPaymentMethod] = useState("");
   const [paymentDate, setPaymentDate] = useState("");
   const [paymentNote, setPaymentNote] = useState("");
   const [submittingPayment, setSubmittingPayment] = useState(false);
 
-  // Accordion state: expanded installment number or null
-  const [expandedAccordion, setExpandedAccordion] = useState<number | null>(
-    null,
-  );
+  // Payment details dialog: the schedule item being viewed, or null when closed
+  const [viewingItem, setViewingItem] = useState<ScheduleItem | null>(null);
 
   // Unpay confirmation dialog
   const [unpayConfirmOpen, setUnpayConfirmOpen] = useState<number | null>(null);
@@ -176,24 +148,23 @@ export default function InstallmentDetail() {
 
   // Build schedule from installment data + DB payment state
   const data = record?.data;
+  const facilityPaymentMethods = data?.payment_methods;
+  const scheduleStartDate = data?.start_date ?? "";
+  const scheduleTotalInstallments = data?.total_installments ?? 0;
+  const recordId = record?.id;
 
   // Build payment method options from facility's payment_methods
   const paymentMethodOptions: CustomSelectOption[] = useMemo(() => {
-    if (!data?.payment_methods) return [];
-    return data.payment_methods.map((m) => ({
+    if (!facilityPaymentMethods) return [];
+    return facilityPaymentMethods.map((m) => ({
       value: PAYMENT_METHOD_LABELS[m.type] || m.type,
       label: PAYMENT_METHOD_LABELS[m.type] || m.type,
     }));
-  }, [data?.payment_methods]);
+  }, [facilityPaymentMethods]);
 
   const schedule = useMemo(
-    () =>
-      buildSchedule(
-        data?.start_date ?? "",
-        data?.total_installments ?? 0,
-        payments,
-      ),
-    [data?.start_date, data?.total_installments, payments],
+    () => buildSchedule(scheduleStartDate, scheduleTotalInstallments, payments),
+    [scheduleStartDate, scheduleTotalInstallments, payments],
   );
 
   // Summary counts (overdue = due AND not paid)
@@ -205,17 +176,15 @@ export default function InstallmentDetail() {
   // Store payment via API (payment method selected from facility's options)
   const handleStorePayment = useCallback(
     async (installmentNumber: number) => {
-      if (!record?.id || submittingPayment) return;
+      if (!recordId || submittingPayment) return;
 
       if (!paymentMethod) {
-        setError("لطفاً شیوه پرداخت را انتخاب کنید");
-        setTimeout(() => setError(""), 3000);
+        notify("لطفاً شیوه پرداخت را انتخاب کنید", "error");
         return;
       }
 
       if (!paymentDate) {
-        setError("لطفاً تاریخ پرداخت را وارد کنید");
-        setTimeout(() => setError(""), 3000);
+        notify("لطفاً تاریخ پرداخت را وارد کنید", "error");
         return;
       }
 
@@ -223,7 +192,7 @@ export default function InstallmentDetail() {
 
       try {
         const result = await storePayment(
-          record.id,
+          recordId,
           installmentNumber,
           paymentMethod,
           paymentDate,
@@ -236,10 +205,13 @@ export default function InstallmentDetail() {
         }
 
         // Close form and reset
-        setPaymentFormOpen(null);
+        setPaymentFormInstallment(null);
         setPaymentMethod("");
         setPaymentDate("");
         setPaymentNote("");
+        notify("پرداخت با موفقیت ثبت شد", "success");
+        // Keep the header notification bell in sync
+        void refreshInstallments();
       } catch (err: unknown) {
         let message = "خطا در ثبت پرداخت";
         if (axios.isAxiosError(err)) {
@@ -248,34 +220,32 @@ export default function InstallmentDetail() {
             message = respData.message;
           }
         }
-        setError(message);
-        setTimeout(() => setError(""), 3000);
+        notify(message, "error");
       } finally {
         setSubmittingPayment(false);
       }
     },
-    [record?.id, paymentMethod, paymentDate, paymentNote, submittingPayment],
+    [recordId, paymentMethod, paymentDate, paymentNote, submittingPayment, notify, setPaymentFormInstallment, refreshInstallments],
   );
 
   // Delete payment via API (unpay)
   const handleDeletePayment = useCallback(
     async (installmentNumber: number) => {
-      if (!record?.id || unpaying !== null) return;
+      if (!recordId || unpaying !== null) return;
 
       setUnpaying(installmentNumber);
 
       try {
-        await deletePayment(record.id, installmentNumber);
+        await deletePayment(recordId, installmentNumber);
 
         // Remove payment from local state
         setPayments((prev) =>
           prev.filter((p) => p.installment_number !== installmentNumber),
         );
 
-        // Close accordion if it was open
-        if (expandedAccordion === installmentNumber) {
-          setExpandedAccordion(null);
-        }
+        notify("پرداخت با موفقیت لغو شد", "success");
+        // Keep the header notification bell in sync
+        void refreshInstallments();
       } catch (err: unknown) {
         let message = "خطا در لغو پرداخت";
         if (axios.isAxiosError(err)) {
@@ -284,14 +254,13 @@ export default function InstallmentDetail() {
             message = respData.message;
           }
         }
-        setError(message);
-        setTimeout(() => setError(""), 3000);
+        notify(message, "error");
       } finally {
         setUnpaying(null);
         setUnpayConfirmOpen(null);
       }
     },
-    [record?.id, expandedAccordion, unpaying],
+    [recordId, unpaying, notify, refreshInstallments],
   );
 
   // Load installment + payments from API
@@ -344,12 +313,47 @@ export default function InstallmentDetail() {
     };
   }, [id]);
 
+  // Open the payment form automatically when arriving from the notification
+  // bell's "Pay Now" link (/installments/:id?pay=<installment_number>).
+  useEffect(() => {
+    if (loading || !record) return;
+
+    const payParam = Number(searchParams.get("pay"));
+    if (!payParam) return;
+
+    setSearchParams({}, { replace: true });
+
+    const totalInstallments = data?.total_installments ?? 0;
+    const alreadyPaid = payments.some(
+      (p) => p.installment_number === payParam,
+    );
+
+    if (
+      payParam >= 1 &&
+      payParam <= totalInstallments &&
+      !alreadyPaid &&
+      paymentFormInstallment === null
+    ) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- open the payment form once after the record loads
+      setPaymentFormInstallment(payParam);
+      setPaymentMethod(
+        paymentMethodOptions.length === 1 ? paymentMethodOptions[0].value : "",
+      );
+      setPaymentDate(getTodayISO());
+      setPaymentNote("");
+    }
+  }, [record, loading, searchParams, setSearchParams, payments, data, paymentFormInstallment, paymentMethodOptions]);
+
   async function handleDeleteConfirm() {
-    if (!record?.id) return;
+    if (!recordId) return;
     setDeleting(true);
     try {
-      await deleteInstallment(record.id);
-      navigate("/installments/list");
+      await deleteInstallment(recordId);
+      // Keep the header notification bell in sync
+      void refreshInstallments();
+      navigate("/installments/list", {
+        state: { toast: "قسط با موفقیت حذف شد" },
+      });
     } catch (err: unknown) {
       let message = "خطا در حذف قسط";
       if (axios.isAxiosError(err)) {
@@ -363,7 +367,7 @@ export default function InstallmentDetail() {
       } else if (err instanceof Error) {
         message = err.message;
       }
-      setError(message);
+      notify(message, "error");
     } finally {
       setDeleting(false);
     }
@@ -638,7 +642,7 @@ export default function InstallmentDetail() {
           </div>
 
           {/* Schedule list — scrollable when many installments */}
-          <div className="max-h-[50vh] space-y-2 overflow-y-auto [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-gray-300 [&::-webkit-scrollbar-track]:bg-transparent">
+          <div className="max-h-[50vh] space-y-2 overflow-x-hidden overflow-y-auto [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-gray-300 [&::-webkit-scrollbar-track]:bg-transparent">
             {schedule.map((item) => (
               <div key={item.index}>
                 {/* Main installment row */}
@@ -651,7 +655,7 @@ export default function InstallmentDetail() {
                         : "border-black/5 bg-gray-50/50"
                   }`}
                 >
-                  {/* Checkbox — shows payment form for unpaid, or toggle unpay for paid */}
+                  {/* Checkbox — opens payment form dialog for unpaid, or unpay confirmation for paid */}
                   {item.paid ? (
                     <button
                       type="button"
@@ -670,7 +674,7 @@ export default function InstallmentDetail() {
                     <button
                       type="button"
                       onClick={() => {
-                        setPaymentFormOpen(item.index);
+                        setPaymentFormInstallment(item.index);
                         // Pre-select first payment method if only one exists
                         setPaymentMethod(
                           paymentMethodOptions.length === 1
@@ -680,7 +684,7 @@ export default function InstallmentDetail() {
                         setPaymentDate(getTodayISO()); // Default to today
                         setPaymentNote("");
                       }}
-                      disabled={paymentFormOpen !== null}
+                      disabled={paymentFormInstallment !== null}
                       className="shrink-0 focus:outline-none disabled:opacity-50"
                       aria-label={`پرداخت قسط ${item.index}`}
                     >
@@ -692,8 +696,13 @@ export default function InstallmentDetail() {
                     </button>
                   )}
 
-                  {/* Installment info */}
-                  <div className="flex flex-1 items-center justify-between gap-2">
+                  {/* Installment info — clicking a paid row opens the payment details dialog */}
+                  <button
+                    type="button"
+                    disabled={!item.paid || !item.payment}
+                    onClick={() => setViewingItem(item)}
+                    className="flex flex-1 cursor-pointer items-center justify-between gap-2 text-right focus:outline-none disabled:cursor-default"
+                  >
                     <span className="text-sm font-bold text-gray-900">
                       قسط {item.index}
                     </span>
@@ -716,145 +725,13 @@ export default function InstallmentDetail() {
                             ? "سررسید شده"
                             : "آینده"}
                       </span>
-                      {/* Accordion toggle for paid installments */}
                       {item.paid && item.payment && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedAccordion(
-                              expandedAccordion === item.index
-                                ? null
-                                : item.index,
-                            )
-                          }
-                          className="flex h-5 w-5 items-center justify-center text-gray-400 hover:text-gray-600"
-                        >
-                          {expandedAccordion === item.index ? (
-                            <ChevronUp className="h-4 w-4" />
-                          ) : (
-                            <ChevronDown className="h-4 w-4" />
-                          )}
-                        </button>
+                        <Eye className="h-4 w-4 shrink-0 text-emerald-500" />
                       )}
                     </div>
-                  </div>
+                  </button>
                 </div>
 
-                {/* Accordion for paid installments */}
-                {item.paid &&
-                  item.payment &&
-                  expandedAccordion === item.index && (
-                    <div className="ml-8 w-full mt-1 rounded-xl border border-emerald-200/40 bg-emerald-50/30 p-4 transition-all">
-                      <div className="space-y-2">
-                        <div className="flex items-center gap-2">
-                          <Clock className="h-3.5 w-3.5 text-emerald-500" />
-                          <span className="text-xs font-semibold text-gray-500">
-                            تاریخ پرداخت:
-                          </span>
-                          <span className="text-xs font-bold text-gray-900">
-                            {item.payment.payment_date
-                              ? formatJalaliDate(item.payment.payment_date)
-                              : "—"}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <CreditCard className="h-3.5 w-3.5 text-emerald-500" />
-                          <span className="text-xs font-semibold text-gray-500">
-                            نحوه پرداخت:
-                          </span>
-                          <span className="text-xs font-bold text-gray-900">
-                            {item.payment.payment_method || "—"}
-                          </span>
-                        </div>
-                        {item.payment.note && (
-                          <div className="flex items-start gap-2">
-                            <StickyNote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
-                            <span className="text-xs font-semibold text-gray-500">
-                              یادداشت:
-                            </span>
-                            <span className="text-xs text-gray-700">
-                              {item.payment.note}
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                {/* Payment form for unpaid installments — dropdown from facility's payment methods */}
-                {paymentFormOpen === item.index && (
-                  <div className="mt-1 rounded-xl border border-amber-200/40 bg-amber-50/30 p-4 transition-all">
-                    <h4 className="mb-3 text-xs font-bold text-gray-700">
-                      ثبت پرداخت قسط {item.index}
-                    </h4>
-                    <div className="space-y-3">
-                      {/* Payment Method — dropdown from facility's payment methods */}
-                      <div>
-                        <label className="mb-1 block text-[11px] font-semibold text-gray-500">
-                          شیوه پرداخت *
-                        </label>
-                        <CustomSelect
-                          value={paymentMethod}
-                          options={paymentMethodOptions}
-                          placeholder="انتخاب کنید..."
-                          onChange={setPaymentMethod}
-                          required
-                          className="w-full"
-                        />
-                      </div>
-                      {/* Payment Date — defaults to today */}
-                      <div>
-                        <label className="mb-1 block text-[11px] font-semibold text-gray-500">
-                          تاریخ پرداخت *
-                        </label>
-                        <JalaliDatePicker
-                          value={paymentDate}
-                          onChange={setPaymentDate}
-                          required
-                        />
-                      </div>
-
-                      {/* Note */}
-                      <div>
-                        <label className="mb-1 block text-[11px] font-semibold text-gray-500">
-                          یادداشت
-                        </label>
-                        <input
-                          type="text"
-                          value={paymentNote}
-                          onChange={(e) => setPaymentNote(e.target.value)}
-                          placeholder="اختیاری..."
-                          className="w-full rounded-lg border border-black/10 bg-white px-3 py-2 text-xs text-gray-900 placeholder:text-gray-400 outline-none transition-all focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20"
-                        />
-                      </div>
-
-                      {/* Action buttons */}
-                      <div className="flex items-center gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => handleStorePayment(item.index)}
-                          disabled={submittingPayment}
-                          className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-emerald-600 disabled:opacity-50"
-                        >
-                          {submittingPayment ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                          )}
-                          ثبت پرداخت
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setPaymentFormOpen(null)}
-                          disabled={submittingPayment}
-                          className="rounded-lg border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition-all hover:bg-gray-50 disabled:opacity-50"
-                        >
-                          انصراف
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
             ))}
           </div>
@@ -876,6 +753,8 @@ export default function InstallmentDetail() {
           </span>
         )}
       </div>
+
+      {renderToast()}
 
       {/* Delete Confirmation Dialog */}
       <ConfirmDialog
@@ -904,6 +783,136 @@ export default function InstallmentDetail() {
         }
         onCancel={() => setUnpayConfirmOpen(null)}
       />
+
+      {/* Payment Details Dialog — shown when clicking a paid installment */}
+      <Dialog
+        open={viewingItem !== null}
+        onClose={() => setViewingItem(null)}
+        title={`جزئیات پرداخت — قسط ${viewingItem?.index ?? ""}`}
+        subtitle={record.title}
+        icon={
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-500">
+            <CheckCircle2 className="h-5 w-5" />
+          </div>
+        }
+      >
+        {viewingItem?.payment && (
+          <div className="space-y-2">
+            <div className="flex items-center gap-3 rounded-xl bg-gray-50 px-4 py-3">
+              <Clock className="h-4 w-4 shrink-0 text-emerald-500" />
+              <span className="text-xs font-semibold text-gray-500">
+                تاریخ پرداخت:
+              </span>
+              <span className="mr-auto text-xs font-bold text-gray-900">
+                {viewingItem.payment.payment_date
+                  ? formatJalaliDate(viewingItem.payment.payment_date)
+                  : "—"}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 rounded-xl bg-gray-50 px-4 py-3">
+              <CreditCard className="h-4 w-4 shrink-0 text-emerald-500" />
+              <span className="text-xs font-semibold text-gray-500">
+                نحوه پرداخت:
+              </span>
+              <span className="mr-auto text-xs font-bold text-gray-900">
+                {viewingItem.payment.payment_method || "—"}
+              </span>
+            </div>
+            {viewingItem.payment.note && (
+              <div className="flex items-start gap-3 rounded-xl bg-gray-50 px-4 py-3">
+                <StickyNote className="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />
+                <span className="text-xs font-semibold text-gray-500">
+                  یادداشت:
+                </span>
+                <span className="mr-auto text-xs leading-relaxed text-gray-700">
+                  {viewingItem.payment.note}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+      </Dialog>
+
+      {/* Payment Form Dialog — for registering a payment on an unpaid installment */}
+      <Dialog
+        open={paymentFormInstallment !== null}
+        onClose={() => {
+          if (!submittingPayment) setPaymentFormInstallment(null);
+        }}
+        title={`ثبت پرداخت قسط ${paymentFormInstallment ?? ""}`}
+        subtitle={record.title}
+        icon={
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 text-amber-500">
+            <Banknote className="h-5 w-5" />
+          </div>
+        }
+      >
+        <div className="space-y-3">
+          {/* Payment Method — dropdown from facility's payment methods */}
+          <div>
+            <label className="mb-1 block text-[11px] font-semibold text-gray-500">
+              شیوه پرداخت *
+            </label>
+            <CustomSelect
+              value={paymentMethod}
+              options={paymentMethodOptions}
+              placeholder="انتخاب کنید..."
+              onChange={setPaymentMethod}
+              className="w-full"
+            />
+          </div>
+
+          {/* Payment Date — defaults to today */}
+          <div>
+            <label className="mb-1 block text-[11px] font-semibold text-gray-500">
+              تاریخ پرداخت *
+            </label>
+            <JalaliDatePicker value={paymentDate} onChange={setPaymentDate} />
+          </div>
+
+          {/* Note */}
+          <div>
+            <label className="mb-1 block text-[11px] font-semibold text-gray-500">
+              یادداشت
+            </label>
+            <input
+              type="text"
+              value={paymentNote}
+              onChange={(e) => setPaymentNote(e.target.value)}
+              placeholder="اختیاری..."
+              className="w-full rounded-lg border border-black/10 bg-white px-3 py-2 text-xs text-gray-900 placeholder:text-gray-400 outline-none transition-all focus:border-indigo-400 focus:ring-2 focus:ring-indigo-500/20"
+            />
+          </div>
+
+          {/* Action buttons */}
+          <div className="flex items-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() =>
+                paymentFormInstallment !== null &&
+                handleStorePayment(paymentFormInstallment)
+              }
+              disabled={submittingPayment}
+              className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-all hover:bg-emerald-600 disabled:opacity-50"
+            >
+              {submittingPayment ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <CheckCircle2 className="h-3.5 w-3.5" />
+              )}
+              ثبت پرداخت
+            </button>
+            <button
+              type="button"
+              onClick={() => setPaymentFormInstallment(null)}
+              disabled={submittingPayment}
+              className="rounded-lg border border-black/10 bg-white px-3 py-1.5 text-xs font-medium text-gray-600 transition-all hover:bg-gray-50 disabled:opacity-50"
+            >
+              انصراف
+            </button>
+          </div>
+        </div>
+      </Dialog>
     </div>
   );
 }
